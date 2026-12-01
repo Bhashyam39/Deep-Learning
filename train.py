@@ -10,13 +10,12 @@ import numpy as np
 import torch
 
 from data_processing import HOT, TEST, TRAIN, VALID, coordinates, load_scan, split_labels
-from graph_data import GraphContext, graph_inputs
-from inference import neural_predict, resolve_device
-from metrics import measure
-from models import MODELS, NEURAL_MODELS
-from models.baselines import predict_graph_idw, predict_mean, predict_ridge, ridge_fit
+from infer_snapshot import neural_predict, predict_model, resolve_device
+from metrics import measure, metric_row, save_learning_curves, save_maps, write_csv
+from models import GRAPH_MODELS, MODELS, NEURAL_MODELS
+from models.baselines import predict_ridge, ridge_fit
 from models.pinn import physics_losses
-from run_outputs import save_learning_curves, save_maps, write_csv
+from models.st_gnn import GraphContext, graph_inputs
 
 
 def synchronize(device):
@@ -70,6 +69,7 @@ def train_neural(name, args, x, y, scaling, temperatures, frames, graph, graph_t
             row.update(val_RMSE_K=rmse, val_heated_RMSE_K=result["heated"]["rmse_K"])
             if rmse < best_rmse:
                 best_model = copy.deepcopy(model.state_dict())
+                best_validation = result
                 best_rmse, best_epoch = rmse, epoch
             print(f"{name:7} epoch {epoch:3} | val RMSE {rmse:7.2f} K | "
                   f"heated RMSE {row['val_heated_RMSE_K']:7.2f} K", flush=True)
@@ -80,12 +80,27 @@ def train_neural(name, args, x, y, scaling, temperatures, frames, graph, graph_t
     train_seconds = time.perf_counter() - started
     model.load_state_dict(best_model)
     metadata = {
-        "best_epoch": best_epoch, "epochs_completed": epoch,
+        "best_epoch": best_epoch, "epochs_completed": epoch, "validation": best_validation,
         "parameters": sum(p.numel() for p in model.parameters()),
         "training_seconds_with_validation": train_seconds,
         "peak_gpu_MB": torch.cuda.max_memory_allocated(device) / 1e6 if device.type == "cuda" else None,
     }
     return model, metadata, history
+
+
+def select_ridge(x, y, temperatures, validation_frames):
+    started = time.perf_counter()
+    best = float("inf")
+    for alpha, coefficients, intercept in ridge_fit(x, y):
+        score = measure(temperatures, predict_ridge(validation_frames, coefficients, intercept))
+        rmse = score["overall"]["rmse_K"]
+        if rmse < best:
+            best = rmse
+            fitted = coefficients, intercept
+            metadata = {"alpha": alpha, "coefficients": coefficients.tolist(), "intercept": intercept,
+                        "validation": score}
+    metadata.update(parameters=5, training_seconds_with_validation=time.perf_counter() - started)
+    return fitted, metadata
 
 
 def run(args):
@@ -121,67 +136,52 @@ def run(args):
         },
         "models": {},
     }
-    fitted = {}
-    histories = {}
     chosen = set(args.models)
-    if "Mean" in chosen:
-        fitted["Mean"] = (lambda frames, context: predict_mean(frames, scaling[0]),
-                          {"parameters": 1, "training_seconds_with_validation": 0.0})
-    if "Ridge" in chosen:
-        ridge_start = time.perf_counter()
-        best = float("inf")
-        for alpha, a, b in ridge_fit(x, y):
-            val_result = measure(temperatures, predict_ridge(val, a, b))
-            score = val_result["overall"]["rmse_K"]
-            if score < best:
-                best, best_alpha, best_a, best_b = score, alpha, a, b
-        fitted["Ridge"] = (lambda frames, context: predict_ridge(frames, best_a, best_b),
-                           {"parameters": 5, "alpha": best_alpha,
-                            "coefficients": best_a.tolist(), "intercept": best_b,
-                            "training_seconds_with_validation": time.perf_counter() - ridge_start})
     graph = None
-    input_val = None
-    if chosen & {"Graph-IDW", "ST-GNN"}:
+    validation_graph = training_graph = None
+    if chosen & GRAPH_MODELS:
         started = time.perf_counter()
         graph = GraphContext(xyz, temperatures, selected, scaling)
-        input_val = graph_inputs(graph, VALID)
-        input_train = graph_inputs(graph, TRAIN, selected) if "ST-GNN" in chosen else None
+        validation_graph = graph_inputs(graph, VALID)
+        if "ST-GNN" in chosen:
+            training_graph = graph_inputs(graph, TRAIN, selected)
         results["settings"]["graph_train_validation_setup_seconds"] = time.perf_counter() - started
-    if "Graph-IDW" in chosen:
-        def idw_predict(frames, context):
-            return predict_graph_idw(context, scaling)
-        fitted["Graph-IDW"] = (idw_predict, {"parameters": 0, "training_seconds_with_validation": 0.0})
-    for name in NEURAL_MODELS:
+
+    fitted, histories = {}, {}
+    for name in ("Mean", "Ridge", "Graph-IDW", *NEURAL_MODELS):
         if name not in chosen:
             continue
-        use_graph = name == "ST-GNN"
-        model, metadata, history = train_neural(
-            name, args, x, y, scaling, temperatures, val,
-            input_val if use_graph else None, input_train if use_graph else None, device,
-        )
-        histories[name] = history
-        fitted[name] = (
-            lambda frames, context, model=model: neural_predict(model, frames, scaling, device, context),
-            metadata,
-        )
-        torch.save({"model": name, "state_dict": model.state_dict(), "scaling": scaling,
-                    "budget": args.budget, "seed": args.seed, "source_sha256": source_sha256},
-                   args.output / f"{name.lower()}.pt")
-        write_csv(args.output / f"{name.lower()}_history.csv", history)
-    for name, (predict, metadata) in fitted.items():
-        context = input_val if name in {"Graph-IDW", "ST-GNN"} else None
-        results["models"][name] = dict(metadata, validation=measure(temperatures, predict(val, context)))
+        if name == "Ridge":
+            model, metadata = select_ridge(x, y, temperatures, val)
+        elif name in NEURAL_MODELS:
+            use_graph = name == "ST-GNN"
+            model, metadata, history = train_neural(
+                name, args, x, y, scaling, temperatures, val,
+                validation_graph if use_graph else None, training_graph if use_graph else None, device,
+            )
+            histories[name] = history
+            torch.save({"model": name, "state_dict": model.state_dict(), "scaling": scaling,
+                        "budget": args.budget, "seed": args.seed, "source_sha256": source_sha256},
+                       args.output / f"{name.lower()}.pt")
+            write_csv(args.output / f"{name.lower()}_history.csv", history)
+        else:
+            model = None
+            predictions = predict_model(name, model, val, scaling, device, validation_graph)
+            metadata = {"parameters": int(name == "Mean"), "training_seconds_with_validation": 0.0,
+                        "validation": measure(temperatures, predictions)}
+        fitted[name] = model
+        results["models"][name] = metadata
     if args.test:
         test_coordinates = {i: coordinates(xyz, i) for i in TEST}
+        test_context = None
         if graph is not None:
             now = time.perf_counter()
             test_context = graph_inputs(graph, TEST)
             results["settings"]["graph_test_setup_seconds"] = time.perf_counter() - now
         to_plot = {}
-        for name, (predict, _) in fitted.items():
-            context = test_context if name in {"Graph-IDW", "ST-GNN"} else None
+        for name, model in fitted.items():
             started = time.perf_counter()
-            predictions = predict(test_coordinates, context)
+            predictions = predict_model(name, model, test_coordinates, scaling, device, test_context)
             results["models"][name]["test_prediction_seconds"] = time.perf_counter() - started
             results["models"][name]["test"] = measure(temperatures, predictions)
             to_plot[name] = predictions[15]
@@ -191,17 +191,11 @@ def run(args):
     for name, result in results["models"].items():
         for split in ("validation", "test"):
             if split in result:
-                metrics = result[split]
-                rows.append({"model": name, "split": split, "budget_per_snapshot": args.budget,
-                             "seed": args.seed, "overall_RMSE_K": metrics["overall"]["rmse_K"],
-                             "overall_MAE_K": metrics["overall"]["mae_K"],
-                             "relative_L2": metrics["overall"]["relative_L2"],
-                             "heated_RMSE_K": metrics["heated"]["rmse_K"],
-                             "heated_MAE_K": metrics["heated"]["mae_K"],
-                             "mean_peak_error_K": metrics["mean_peak_error_K"],
-                             "train_s_with_val": result["training_seconds_with_validation"],
-                             "test_prediction_s": result.get("test_prediction_seconds"),
-                             "parameters": result["parameters"]})
+                row = metric_row(name, split, result[split], results["settings"])
+                row.update(train_s_with_val=result["training_seconds_with_validation"],
+                           test_prediction_s=result.get("test_prediction_seconds"),
+                           parameters=result["parameters"])
+                rows.append(row)
     write_csv(args.output / "metrics.csv", rows)
     if args.plots:
         save_learning_curves(args.output, histories)
@@ -218,8 +212,9 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--budget", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--epochs", type=int, default=75)
-    parser.add_argument("--batch-size", type=int, default=2048)
+    parser.add_argument("--quick", action="store_true", help="Default to five epochs and batches of 1,000.")
+    parser.add_argument("--epochs", type=int)
+    parser.add_argument("--batch-size", type=int)
     parser.add_argument("--eval-every", type=int, default=5)
     parser.add_argument("--patience", type=int, default=20)
     parser.add_argument("--threads", type=int, default=2)
@@ -229,7 +224,12 @@ def main():
     parser.add_argument("--models", choices=MODELS, nargs="+", default=MODELS)
     parser.add_argument("--test", action="store_true", help="Evaluate frozen models on the five reserved times.")
     parser.add_argument("--plots", action="store_true")
-    run(parser.parse_args())
+    args = parser.parse_args()
+    if args.epochs is None:
+        args.epochs = 5 if args.quick else 75
+    if args.batch_size is None:
+        args.batch_size = 1000 if args.quick else 2048
+    run(args)
 
 
 if __name__ == "__main__":

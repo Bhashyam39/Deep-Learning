@@ -6,10 +6,9 @@ from pathlib import Path
 import torch
 
 from data_processing import TEST, VALID
-from inference import predict_run, resolve_device
-from metrics import measure
+from infer_snapshot import predict_run, resolve_device
+from metrics import measure, metric_row, write_csv
 from models import MODELS
-from run_outputs import write_csv
 
 SPLITS = {"validation": VALID, "test": TEST}
 
@@ -23,13 +22,7 @@ def evaluate_run(data_path, run_dir, output, splits, device, models=None):
         scores = {split: measure(temperatures, {i: predictions[i] for i in SPLITS[split]}) for split in splits}
         report["models"][name] = scores
         for split, score in scores.items():
-            rows.append({
-                "model": name, "split": split,
-                "budget_per_snapshot": settings["labels_per_training_snapshot"], "seed": settings["seed"],
-                "overall_RMSE_K": score["overall"]["rmse_K"], "overall_MAE_K": score["overall"]["mae_K"],
-                "relative_L2": score["overall"]["relative_L2"], "heated_RMSE_K": score["heated"]["rmse_K"],
-                "heated_MAE_K": score["heated"]["mae_K"], "mean_peak_error_K": score["mean_peak_error_K"],
-            })
+            rows.append(metric_row(name, split, score, settings))
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
     (output / "metrics.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
